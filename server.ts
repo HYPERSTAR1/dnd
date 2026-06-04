@@ -8,6 +8,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import fs from "fs";
 
 dotenv.config();
 
@@ -15,20 +16,70 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
+  res.setHeader("Access-Control-Allow-Headers", "X-Requested-With, content-type, Authorization");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
 app.use(express.json({ limit: '10mb' }));
 
 // In-Memory Storage for Game Rooms
 import { GameSession, Character, MainStorySegment, GameSettings, DmOutcome } from "./src/types";
 
 const rooms = new Map<string, GameSession>();
+const SHARED_SAVES_FILE = path.join(process.cwd(), "rooms-store.json");
 
-// Cleanup old rooms periodically (older than 6 hours)
-setInterval(() => {
-  const sixHoursAgo = Date.now() - 6 * 60 * 60 * 1000;
-  for (const [code, session] of rooms.entries()) {
-    if (session.lastActiveAt < sixHoursAgo) {
-      rooms.delete(code);
+// Save rooms map back to disk
+function saveRoomsToDisk() {
+  try {
+    const data = JSON.stringify(Array.from(rooms.entries()), null, 2);
+    fs.writeFileSync(SHARED_SAVES_FILE, data, "utf8");
+  } catch (err) {
+    console.warn("Could not save active sessions persistently to disk:", err);
+  }
+}
+
+// Load rooms map from disk on server boot
+function loadRoomsFromDisk() {
+  try {
+    if (fs.existsSync(SHARED_SAVES_FILE)) {
+      const data = fs.readFileSync(SHARED_SAVES_FILE, "utf8");
+      if (data.trim()) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed)) {
+          rooms.clear();
+          for (const [code, session] of parsed) {
+            rooms.set(code, session);
+          }
+          console.log(`[Persistence] Loaded ${rooms.size} active sessions safely from file.`);
+        }
+      }
     }
+  } catch (err) {
+    console.warn("Could not load active rooms from persistent file storage:", err);
+  }
+}
+
+// Load rooms on boot
+loadRoomsFromDisk();
+
+// Cleanup old rooms periodically (older than 12 hours) and backup state
+setInterval(() => {
+  const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000;
+  let deletedAny = false;
+  for (const [code, session] of rooms.entries()) {
+    if (session.lastActiveAt < twelveHoursAgo) {
+      rooms.delete(code);
+      deletedAny = true;
+    }
+  }
+  if (deletedAny) {
+    saveRoomsToDisk();
   }
 }, 30 * 60 * 1000);
 
@@ -68,9 +119,38 @@ function generateRoomCode(): string {
 
 // ==================== API ROUTES ====================
 
+// Auto-save rooms state to disk after any mutating game room request succeeds
+app.use((req, res, next) => {
+  res.on("finish", () => {
+    if (req.method === "POST" && req.path.startsWith("/api/room")) {
+      saveRoomsToDisk();
+    }
+  });
+  next();
+});
+
 // Health check
 app.get("/api/health", (req, res) => {
   res.json({ status: "ok", roomsActive: rooms.size });
+});
+
+// Reconstitute / Restore game session (used to restore client-side backup state on backend reload)
+app.post("/api/room/restore", (req, res) => {
+  try {
+    const { session } = req.body;
+    if (!session || !session.roomCode) {
+      return res.status(400).json({ error: "GameSession object with a roomCode is required to restore." });
+    }
+    const code = session.roomCode.toUpperCase().trim();
+    
+    // Maintain persistence in memory and disk
+    rooms.set(code, session);
+    saveRoomsToDisk();
+    
+    res.json({ success: true, session });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Create Room
